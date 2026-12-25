@@ -180,7 +180,7 @@ def test_plugin_health_matches_update_manager_contract_without_requiring_locatio
             "tools_registered": True,
         },
         "reasons": [],
-        "version": "0.8.0",
+        "version": "0.8.1",
     }
     asyncio.run(plugin.terminate())
 
@@ -417,3 +417,41 @@ def test_background_loop_exits_when_cache_and_proactive_delivery_are_disabled():
     asyncio.run(asyncio.wait_for(plugin._opportunity_loop(), timeout=0.1))
     assert plugin._proactive_last_status == "disabled"
     asyncio.run(plugin.terminate())
+
+def test_receipt_outcomes_have_distinct_retry_policy(tmp_path):
+    from unittest.mock import AsyncMock
+    from astrbot_plugin_environment_awareness.core.proactive import ProactiveDeliveryState
+
+    # Exercise the real orchestrator and disk ledger; the transport is synthetic.
+    for reason, expected_calls in (
+        ("delivery_unconfirmed", 1), ("delivery_partial_unconfirmed", 1),
+        ("partial_platform_unavailable", 1), ("send_failed_partial", 1),
+        ("platform_unavailable", 2),
+    ):
+        deliver = AsyncMock(side_effect=[
+            {"sent": False, "reason": reason}, {"sent": True, "reason": "sent"},
+        ])
+        peer = SimpleNamespace(deliver_environment_opportunity=deliver,
+            proactive_delivery_contract=lambda: {"name": "conversation.proactive_delivery", "version": "1.0"})
+        plugin = EnvironmentAwarenessPlugin.__new__(EnvironmentAwarenessPlugin)
+        plugin._delivery_state = ProactiveDeliveryState(tmp_path / (reason + ".json"))
+        plugin.service = SimpleNamespace(settings=lambda: SimpleNamespace(
+            proactive_enabled=True, proactive_paused=False, care_person_id="test-person",
+            care_recipient_umo="fake:FriendMessage:test", proactive_min_severity="medium",
+            proactive_quiet_start="00:00", proactive_quiet_end="00:00", proactive_daily_limit=3))
+        plugin.get_cached_opportunity = lambda **_: {"event_key": "test-warning",
+            "revision": "fixture", "severity": "high", "location": {"timezone": "UTC"}}
+        plugin._get_plugin_instance = lambda _: peer
+        statuses = []
+        plugin.record_invocation = lambda *a, **kw: statuses.append(kw.get("status", "success"))
+        asyncio.run(plugin._maybe_send_proactive())
+        plugin._delivery_state = ProactiveDeliveryState(tmp_path / (reason + ".json"))
+        asyncio.run(plugin._maybe_send_proactive())
+        assert deliver.await_count == expected_calls
+        assert statuses[0] == {
+            "platform_unavailable": "unavailable", "delivery_unconfirmed": "dispatch_unconfirmed",
+            "delivery_partial_unconfirmed": "partial_unconfirmed", "send_failed_partial": "partial_unconfirmed",
+            "partial_platform_unavailable": "partial",
+        }[reason]
+        assert sum(plugin._delivery_state.snapshot()["daily_counts"].values()) == (
+            1 if reason == "platform_unavailable" else 0)

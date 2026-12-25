@@ -489,12 +489,15 @@ class EnvironmentService:
         earthquakes: list[EarthquakeEvent] = []
         official_warnings: list[dict[str, Any]] = []
         confirmed_sources: list[str] = []
+        source_states: dict[str, str] = {}
         stale = False
 
         if isinstance(weather_result, Exception):
             errors["open-meteo-weather"] = self._safe_provider_error(weather_result)
+            source_states["open-meteo-weather"] = "unavailable"
         else:
             confirmed_sources.append("open-meteo-weather")
+            source_states["open-meteo-weather"] = "stale" if weather_result.stale else "fresh"
             stale = stale or weather_result.stale
             weather_signals = evaluate_weather_risks(weather_result.value, settings)
 
@@ -502,8 +505,10 @@ class EnvironmentService:
         suppressed = 0
         if isinstance(earthquake_result, Exception):
             errors["usgs-earthquake"] = self._safe_provider_error(earthquake_result)
+            source_states["usgs-earthquake"] = "unavailable"
         else:
             confirmed_sources.append("usgs-earthquake")
+            source_states["usgs-earthquake"] = "stale" if earthquake_result.stale else "fresh"
             stale = stale or earthquake_result.stale
             cutoff = _utc_now() - timedelta(hours=hours)
             for feature in earthquake_result.value.get("features") or []:
@@ -527,14 +532,18 @@ class EnvironmentService:
 
         if not settings.official_weather_warnings_enabled:
             official_warning_status = "disabled"
+            source_states["nmc-weather-warning"] = "disabled"
         elif not province:
             official_warning_status = "unsupported_region"
+            source_states["nmc-weather-warning"] = "unsupported_region"
         elif isinstance(warning_result, Exception):
             official_warning_status = "unavailable"
+            source_states["nmc-weather-warning"] = "unavailable"
             errors["nmc-weather-warning"] = self._safe_provider_error(warning_result)
         elif warning_result is not None:
             official_warning_status = "confirmed"
             confirmed_sources.append("nmc-weather-warning")
+            source_states["nmc-weather-warning"] = "stale" if warning_result.stale else "fresh"
             stale = stale or warning_result.stale
             official_warnings, self._last_warning_filter_stats = filter_nmc_warnings(
                 warning_result.value,
@@ -544,6 +553,7 @@ class EnvironmentService:
             )
         else:
             official_warning_status = "unsupported_region"
+            source_states["nmc-weather-warning"] = "unsupported_region"
 
         earthquakes.sort(
             key=lambda event: (
@@ -564,7 +574,7 @@ class EnvironmentService:
         has_events = bool(earthquakes or weather_signals or official_warnings)
         if not confirmed_sources:
             status = "unable_to_confirm"
-        elif errors:
+        elif errors or stale:
             status = (
                 "relevant_events_partial" if has_events else "partially_unavailable"
             )
@@ -591,6 +601,7 @@ class EnvironmentService:
             "official_warning_region": province or None,
             "earthquakes": [event.public_dict() for event in earthquakes],
             "confirmed_sources": confirmed_sources,
+            "source_states": source_states,
             "provider_errors": errors,
             "stale": stale,
             "fetched_at": _utc_now().isoformat(),

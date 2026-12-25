@@ -169,7 +169,7 @@ const consequenceNotes = {
   },
   opportunity_cache_enabled: {
     level: "warn",
-    text: "关闭后后台不再刷新关心候选；命令与 AI 工具调用仍可临时查询，但不会积累候选。",
+    text: "关闭后普通回复不再引入环境关心候选；若主动关心仍开启，则后台继续为主动关心刷新。命令与 AI 工具调用不受影响。",
   },
   proactive_enabled: {
     level: "danger",
@@ -177,7 +177,7 @@ const consequenceNotes = {
   },
   proactive_paused: {
     level: "danger",
-    text: "勾选后立即暂停主动发送（保留候选与记录）；取消勾选不会补发暂停期间的消息。",
+    text: "勾选后立即暂停主动发送（保留候选与记录）；取消后仅重新判断仍有效的当前候选，不补发已过期候选。",
   },
   weather_risk_enabled: {
     level: "warn",
@@ -304,13 +304,16 @@ function renderRuntime(status) {
     : "关闭";
   const opportunity = status.opportunity_cache || {};
   const candidate = opportunity.candidate;
-  elements.opportunityCache.textContent = !opportunity.enabled
+  elements.opportunityCache.textContent = !opportunity.background_enabled && !opportunity.enabled
     ? "关闭"
     : candidate
       ? `${candidate.severity || "-"} · ${candidate.kind || "-"}${candidate.stale ? " · 旧" : ""}`
       : opportunity.background_task_running
         ? "后台运行 · 暂无候选"
         : "等待常驻地点";
+  if (!opportunity.enabled && opportunity.background_enabled) {
+    elements.opportunityCache.textContent += " · 仅主动关心";
+  }
   const proactive = status.proactive_delivery || {};
   elements.proactiveStatus.textContent = !proactive.enabled
     ? "关闭"

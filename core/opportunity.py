@@ -138,6 +138,21 @@ def _candidate(
     }
 
 
+def alert_source_state(alerts: dict[str, Any] | None, provider: str) -> str:
+    """Freshness belongs to each underlying source, not the combined snapshot.
+
+    Aggregate stale remains backward-compatible for older fixtures/consumers.
+    """
+    if not isinstance(alerts, dict):
+        return "unavailable"
+    states = alerts.get("source_states")
+    if isinstance(states, dict) and provider in states:
+        return str(states[provider])
+    if provider in (alerts.get("provider_errors") or {}):
+        return "unavailable"
+    return "stale" if alerts.get("stale") else "fresh"
+
+
 def select_opportunity(
     alerts: dict[str, Any] | None,
     air_quality: dict[str, Any] | None,
@@ -184,7 +199,7 @@ def select_opportunity(
                 location=location,
                 observed_at=warning.get("issued_at"),
                 fetched_at=alerts.get("fetched_at"),
-                stale=alerts.get("stale", False),
+                stale=alert_source_state(alerts, "nmc-weather-warning") != "fresh",
                 source_kind="official_warning",
                 source_provider="中央气象台",
                 dedupe_parts=(
@@ -238,7 +253,7 @@ def select_opportunity(
                 location=location,
                 observed_at=event.get("occurred_at"),
                 fetched_at=alerts.get("fetched_at"),
-                stale=alerts.get("stale", False),
+                stale=alert_source_state(alerts, "usgs-earthquake") != "fresh",
                 source_kind="official_feed",
                 source_provider="USGS",
                 dedupe_parts=(event.get("event_id") or event.get("occurred_at"),),
@@ -312,7 +327,7 @@ def select_opportunity(
                 location=location,
                 observed_at=date,
                 fetched_at=alerts.get("fetched_at"),
-                stale=alerts.get("stale", False),
+                stale=alert_source_state(alerts, "open-meteo-weather") != "fresh",
                 source_kind="model_risk_signal",
                 source_provider="Open-Meteo",
                 dedupe_parts=(location_name, kind, date),

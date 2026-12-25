@@ -30,7 +30,7 @@ from .core.formatters import (
     format_datetime,
     format_weather,
 )
-from .core.opportunity import select_opportunity, severity_at_least
+from .core.opportunity import SEVERITY_ORDER, alert_source_state, select_opportunity, severity_at_least
 from .core.proactive import ProactiveDeliveryState, local_delivery_window
 from .core.providers import OpenDataProvider
 from .core.service import EnvironmentService
@@ -50,7 +50,7 @@ from .series_webui import EnvironmentWebUIAdapter
 from .tools import create_tools
 
 PLUGIN_NAME = "astrbot_plugin_environment_awareness"
-PLUGIN_VERSION = "0.8.0"
+PLUGIN_VERSION = "0.8.1"
 _TOOL_NAMES = {
     "get_local_datetime",
     "get_local_calendar",
@@ -107,7 +107,7 @@ class EnvironmentAwarenessPlugin(Star):
         self._series_webui = EnvironmentWebUIAdapter(self)
         self._tools = create_tools(self)
         self._calendar_awareness_seen: set[tuple[str, str]] = set()
-        self._opportunity_awareness_seen: set[tuple[str, str]] = set()
+        self._opportunity_awareness_seen: dict[tuple[str, str], int] = {}
         self._cached_opportunity: dict[str, Any] | None = None
         self._opportunity_cached_at = 0.0
         self._opportunity_location_setting = ""
@@ -300,6 +300,8 @@ class EnvironmentAwarenessPlugin(Star):
         if not isinstance(candidate, dict):
             return None
         settings = self.service.settings()
+        if not (settings.opportunity_cache_enabled or settings.proactive_enabled):
+            return None
         if (
             self._opportunity_location_setting
             and self._opportunity_location_setting != settings.default_location
@@ -310,6 +312,14 @@ class EnvironmentAwarenessPlugin(Star):
         if age > fresh_for + settings.stale_cache_seconds:
             return None
         result = copy.deepcopy(candidate)
+        expires = result.get("valid_until")
+        if expires:
+            try:
+                expiry = datetime.fromisoformat(str(expires))
+                if expiry.tzinfo is None or datetime.now(UTC) >= expiry:
+                    result["stale"] = True
+            except (ValueError, TypeError):
+                result["stale"] = True
         if age > fresh_for:
             result["stale"] = True
         if result.get("stale") and not allow_stale:
@@ -394,7 +404,12 @@ class EnvironmentAwarenessPlugin(Star):
             source_unavailable = (
                 (
                     previous_kind in _ALERT_OPPORTUNITY_KINDS
-                    and (not isinstance(alerts, dict) or bool(alerts.get("stale")))
+                    and alert_source_state(
+                        alerts if isinstance(alerts, dict) else None,
+                        "nmc-weather-warning" if previous_kind == "official_weather_warning"
+                        else "usgs-earthquake" if previous_kind == "earthquake"
+                        else "open-meteo-weather",
+                    ) in {"stale", "unavailable"}
                 )
                 or (
                     previous_kind in _AIR_OPPORTUNITY_KINDS
@@ -592,16 +607,29 @@ class EnvironmentAwarenessPlugin(Star):
             )
             self._proactive_last_status = "sent"
         else:
-            self.record_invocation(
-                "proactive",
-                "environment_delivery",
-                status="suppressed",
-                started_at=started_at,
-            )
             reason = str(
                 result.get("reason") if isinstance(result, dict) else "suppressed"
             )[:80]
-            if reason in {
+            dispatch_states = {
+                "delivery_unconfirmed": "dispatch_unconfirmed",
+                "delivery_partial_unconfirmed": "partial_unconfirmed",
+                "partial_platform_unavailable": "partial",
+                "send_failed_partial": "partial_unconfirmed",  # prior version
+                "platform_unavailable": "unavailable",
+            }
+            # A missing platform or an inconclusive receipt is not model silence.
+            status = dispatch_states.get(reason, "suppressed")
+            self.record_invocation(
+                "proactive",
+                "environment_delivery",
+                status=status,
+                started_at=started_at,
+            )
+            # Never automatically replay a whole event if a previous send
+            # reached (or may have reached) the platform; a severity upgrade
+            # remains a distinct decision. A confirmed missing platform before
+            # the first segment is retryable after reconnection.
+            if status in {"dispatch_unconfirmed", "partial_unconfirmed", "partial"} or reason in {
                 "dialogue_model_suppressed",
                 "empty_message",
                 "service_followup_rejected",
@@ -766,7 +794,8 @@ class EnvironmentAwarenessPlugin(Star):
         settings = self.service.settings()
         candidate = self.get_cached_opportunity(allow_stale=False)
         if (
-            candidate is not None
+            settings.opportunity_cache_enabled
+            and candidate is not None
             and bool(origin)
             and settings.care_person_id
             and settings.care_recipient_umo
@@ -774,7 +803,8 @@ class EnvironmentAwarenessPlugin(Star):
         ):
             event_key = str(candidate.get("event_key") or "")
             seen_key = (str(origin), event_key)
-            if event_key and seen_key not in self._opportunity_awareness_seen:
+            rank = SEVERITY_ORDER.get(str(candidate.get("severity") or ""), -1)
+            if event_key and rank > self._opportunity_awareness_seen.get(seen_key, -2):
                 fragment = await self._flow_reply_fragment(
                     candidate,
                     settings.care_person_id,
@@ -783,9 +813,9 @@ class EnvironmentAwarenessPlugin(Star):
                 if fragment and "[境·环境关心候选]" not in prompt:
                     prompt = f"{prompt}\n\n{fragment}" if prompt else fragment
                     self.record_invocation("awareness", "opportunity_prompt")
-                    self._opportunity_awareness_seen.add(seen_key)
+                    self._opportunity_awareness_seen[seen_key] = rank
                     if len(self._opportunity_awareness_seen) > 4096:
-                        self._opportunity_awareness_seen = {seen_key}
+                        self._opportunity_awareness_seen = {seen_key: rank}
 
         req.system_prompt = prompt
 
@@ -841,6 +871,7 @@ class EnvironmentAwarenessPlugin(Star):
             {
                 "opportunity_cache": {
                     "enabled": settings.opportunity_cache_enabled,
+                    "background_enabled": settings.opportunity_cache_enabled or settings.proactive_enabled,
                     "background_task_running": bool(
                         self._background_task is not None
                         and not self._background_task.done()

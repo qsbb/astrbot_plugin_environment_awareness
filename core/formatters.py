@@ -176,6 +176,8 @@ def format_alerts(snapshot: dict[str, Any]) -> str:
     earthquakes = snapshot.get("earthquakes") or []
     if not weather and not official and not earthquakes:
         suffix = "部分数据源不可用。" if snapshot.get("provider_errors") else ""
+        if snapshot.get("stale"):
+            suffix += "部分或全部数据来自旧缓存，不能据此确认当前无风险。"
         return (
             f"在已确认的数据源和设定阈值内，暂未发现与 {location} 有实际关系的事件。"
             f"{suffix}"
@@ -198,8 +200,13 @@ def format_alerts(snapshot: dict[str, Any]) -> str:
             f"距设定地点约 {event.get('distance_km', '?')} km，"
             f"{event.get('relevance', '相关')}。"
         )
+    if snapshot.get("stale"):
+        states = snapshot.get("source_states") or {}
+        labels = {"nmc-weather-warning": "中央气象台", "usgs-earthquake": "USGS", "open-meteo-weather": "Open-Meteo"}
+        names = [labels.get(k, k) for k, v in states.items() if v == "stale"]
+        lines.append("旧缓存来源：" + ("、".join(names) or "部分来源") + "；旧数据不能视为刚刚确认。")
     lines.append(
-        "标有“官方预警”的条目来自中央气象台当前预警列表；"
+        "标有“官方预警”的条目来自中央气象台预警列表；"
         "Open-Meteo 天气项是模型风险信号，地震影响为距离启发式筛选。"
     )
     return "\n".join(lines)
